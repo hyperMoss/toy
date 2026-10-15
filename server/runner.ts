@@ -1,0 +1,394 @@
+import {
+  activeStates,
+  id,
+  now,
+  Store,
+  type Project,
+  type Run,
+  type Version,
+} from "./db.js";
+import type { Config } from "./config.js";
+import {
+  modelCall,
+  responseSchema,
+  systemPrompt,
+  type ModelCall,
+} from "./model.js";
+import { prepareHtml, sourceHtml } from "./html.js";
+
+export class HttpError extends Error {
+  constructor(
+    public status: number,
+    message: string,
+  ) {
+    super(message);
+  }
+}
+export class Runner {
+  controllers = new Map<string, AbortController>();
+  constructor(
+    public store: Store,
+    public config: Config,
+    private call: ModelCall = modelCall(config),
+  ) {}
+  readiness() {
+    if (!this.config.enabled) return "生成服务已暂停，请稍后再试。";
+    if (!this.config.apiKey) return "尚未配置模型密钥，请联系管理员完成连接。";
+    if (!this.config.monthlyBudget)
+      return "尚未设置模型用量预算，请联系管理员。";
+    return null;
+  }
+  submit(project: Project, prompt: string, requestKey: string, workflowBranchId?: string, workflowNodeId?: string) {
+    const s = this.store;
+    const run = s.transaction(() => {
+      const duplicate = s.get<Run>(
+        "SELECT * FROM runs WHERE project_id=? AND request_key=?",
+        project.id,
+        requestKey,
+      );
+      if (duplicate) return duplicate;
+      const reason = this.readiness();
+      if (reason) throw new HttpError(503, reason);
+      if (
+        s.get(
+          `SELECT id FROM runs WHERE project_id=? AND status IN ${activeStates}`,
+          project.id,
+        )
+      )
+        throw new HttpError(409, "当前任务还在进行，请完成或停止后再提交。");
+      const count = s.get<{ n: number }>(
+        `SELECT count(*) n FROM runs WHERE status IN ${activeStates}`,
+      )!.n;
+      if (count >= this.config.concurrency)
+        throw new HttpError(429, "当前工作席位已满，请稍后重试。");
+      const used = s.get<{ n: number }>(
+        "SELECT count(*) n FROM runs WHERE project_id=? AND created_at>=?",
+        project.id,
+        now().slice(0, 10),
+      )!.n;
+      if (used >= this.config.dailyLimit)
+        throw new HttpError(429, "今天的生成次数已用完，请明天再来。");
+      if (this.budgetUsed() >= this.config.monthlyBudget)
+        throw new HttpError(429, "本月模型额度已用完，请联系管理员。");
+      const runId = id();
+      const current = s.get<Project>(
+        "SELECT * FROM projects WHERE id=?",
+        project.id,
+      )!;
+      s.exec(
+        "INSERT INTO runs(id,project_id,base_version,status,prompt,request_key,error,created_at,updated_at,workflow_branch_id,workflow_node_id) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+        runId,
+        project.id,
+        workflowBranchId
+          ? s.get<{ candidate_version_id: string | null }>("SELECT candidate_version_id FROM workflow_branches WHERE id=? AND project_id=?", workflowBranchId, project.id)?.candidate_version_id || null
+          : current.current_version,
+        "accepted",
+        prompt,
+        requestKey,
+        null,
+        now(),
+        now(),
+        workflowBranchId || null,
+        workflowNodeId || null,
+      );
+      if (workflowBranchId && workflowNodeId) {
+        s.exec("INSERT INTO workflow_messages(id,project_id,branch_id,node_id,role,content,created_at) VALUES(?,?,?,?,?,?,?)", id(), project.id, workflowBranchId, workflowNodeId, "user", prompt, now());
+        s.exec("UPDATE workflow_nodes SET status='running',prompt=?,run_id=? WHERE id=?", prompt, runId, workflowNodeId);
+      } else s.message(project.id, "user", prompt, runId);
+      s.event(runId, "accepted", "需求已收到，准备构建。");
+      return s.get<Run>("SELECT * FROM runs WHERE id=?", runId)!;
+    });
+    if (run.status === "accepted" && !this.controllers.has(run.id)) {
+      const controller = new AbortController();
+      this.controllers.set(run.id, controller);
+      setImmediate(() => {
+        void this.execute(run, controller);
+      });
+    }
+    return run;
+  }
+  budgetUsed() {
+    return this.store.get<{ n: number }>(
+      "SELECT COALESCE(sum(CASE WHEN actual IS NULL THEN reserved ELSE actual END),0) n FROM usage WHERE created_at>=?",
+      now().slice(0, 7),
+    )!.n;
+  }
+  live(runId: string) {
+    return !!this.store.get(
+      `SELECT id FROM runs WHERE id=? AND status IN ${activeStates}`,
+      runId,
+    );
+  }
+  stop(run: Run) {
+    if (!this.live(run.id)) return;
+    this.store.transaction(() => {
+      this.store.event(run.id, "cancelled", "任务已停止，已有版本已保留。");
+      if (run.workflow_branch_id && run.workflow_node_id) {
+        this.store.exec("INSERT INTO workflow_messages(id,project_id,branch_id,node_id,role,content,created_at) VALUES(?,?,?,?,?,?,?)", id(), run.project_id, run.workflow_branch_id, run.workflow_node_id, "assistant", "已停止本次生成，已有版本保持不变。", now());
+        this.store.exec("UPDATE workflow_nodes SET status='cancelled' WHERE id=?", run.workflow_node_id);
+      } else this.store.message(run.project_id, "assistant", "已停止本次构建，已有版本保持不变。", run.id);
+    });
+    this.controllers.get(run.id)?.abort();
+  }
+  async execute(run: Run, controller: AbortController) {
+    const s = this.store;
+    let usageId: string | null = null;
+    const timer = setTimeout(
+      () => controller.abort(new Error("timeout")),
+      this.config.timeout,
+    );
+    try {
+      if (!this.live(run.id)) return;
+      const project = s.get<Project>(
+        "SELECT * FROM projects WHERE id=?",
+        run.project_id,
+      )!;
+      const branchId = s.get<{ workflow_branch_id: string | null }>("SELECT workflow_branch_id FROM runs WHERE id=?", run.id)?.workflow_branch_id;
+      const workflowNode = run.workflow_node_id ? s.get<{ kind: string; parent_id: string | null }>("SELECT kind,parent_id FROM workflow_nodes WHERE id=? AND project_id=?", run.workflow_node_id, project.id) : undefined;
+      const branch = branchId ? s.get<{ candidate_version_id: string | null; head_node_id: string | null }>("SELECT candidate_version_id,head_node_id FROM workflow_branches WHERE id=? AND project_id=?", branchId, project.id) : undefined;
+      const baseVersionId = branchId ? branch?.candidate_version_id || null : run.base_version;
+      const version = baseVersionId
+        ? s.get<Version>("SELECT * FROM versions WHERE id=?", baseVersionId)
+        : undefined;
+      const context = JSON.stringify({
+        request: run.prompt,
+        workflowMode: workflowNode?.kind === "discussion" ? "discussion" : "generate",
+        alreadyClarified: branchId ? false : !!project.clarified,
+        requirements: version?.requirements || project.requirements,
+        currentHtml: version ? sourceHtml(version.html) : "",
+        recentConversation: branchId ? s.all("SELECT role,content FROM workflow_messages WHERE branch_id=? ORDER BY created_at DESC LIMIT 8", branchId).reverse() : s
+          .all(
+            "SELECT role,content FROM messages WHERE project_id=? ORDER BY rowid DESC LIMIT 6",
+            project.id,
+          )
+          .reverse(),
+      });
+      const messages = [
+        { role: "system", content: systemPrompt },
+        { role: "user", content: context },
+      ];
+      s.event(run.id, "generating", "正在理解需求并生成网页。");
+      for (let attempt = 0; attempt < 2; attempt++) {
+        if (!this.live(run.id)) return;
+        if (controller.signal.aborted) throw new Error("timeout");
+        const bytes = Buffer.byteLength(JSON.stringify(messages));
+        if (bytes > this.config.contextBytes)
+          throw new Error(
+            "页面或对话已超出单次处理上限，请联系管理员调整上限或缩小需求。",
+          );
+        // UTF-8 bytes plus conservative framing overhead bound input tokens for this text-only adapter.
+        const reserve =
+          bytes + messages.length * 128 + this.config.outputTokens;
+        usageId = id();
+        s.transaction(() => {
+          if (this.budgetUsed() + reserve > this.config.monthlyBudget)
+            throw new Error("剩余额度不足以安全启动本次调用，请联系管理员。");
+          s.exec(
+            "INSERT INTO usage VALUES(?,?,?,?,?,?,?)",
+            usageId!,
+            run.id,
+            this.config.model,
+            reserve,
+            null,
+            "reserved",
+            now(),
+          );
+        });
+        const result = await this.call(messages, controller.signal);
+        if (result.usage !== undefined)
+          s.exec(
+            "UPDATE usage SET actual=?,status='settled' WHERE id=?",
+            result.usage,
+            usageId,
+          );
+        else
+          s.exec("UPDATE usage SET status='unconfirmed' WHERE id=?", usageId);
+        usageId = null;
+        if (!this.live(run.id)) return;
+        if (controller.signal.aborted) throw new Error("timeout");
+        s.event(run.id, "checking", "正在检查网页格式和允许的内容。");
+        try {
+          if (result.truncated)
+            throw new Error("输出被截断，请缩短网页并返回完整结果。");
+          const data = responseSchema.parse(
+            JSON.parse(result.content.replace(/^```(?:json)?\s*|\s*```$/g, "")),
+          );
+          if (data.kind === "discussion") {
+            if (!branchId || !run.workflow_node_id || workflowNode?.kind !== "discussion") throw new Error("讨论回复类型与当前步骤不匹配。");
+            s.transaction(() => {
+              s.exec("UPDATE workflow_nodes SET status='completed' WHERE id=?", run.workflow_node_id!);
+              s.exec("UPDATE workflow_branches SET head_node_id=? WHERE id=?", run.workflow_node_id!, branchId);
+              s.exec("INSERT INTO workflow_messages(id,project_id,branch_id,node_id,role,content,created_at) VALUES(?,?,?,?,?,?,?)", id(), project.id, branchId, run.workflow_node_id!, "assistant", data.reply, now());
+              s.event(run.id, "completed", "节点讨论已回复。");
+            });
+            return;
+          }
+          if (data.kind === "clarify") {
+            if (project.clarified)
+              throw new Error(
+                "已进行过澄清，请使用待补充信息生成网页，不要继续提问。",
+              );
+            s.transaction(() => {
+              if (branchId && run.workflow_node_id) {
+                s.exec("UPDATE workflow_nodes SET status='waiting_input' WHERE id=?", run.workflow_node_id);
+                s.exec("INSERT INTO workflow_messages(id,project_id,branch_id,node_id,role,content,created_at) VALUES(?,?,?,?,?,?,?)", id(), project.id, branchId, run.workflow_node_id, "assistant", data.question, now());
+              } else s.message(project.id, "assistant", data.question, run.id);
+              s.event(
+                run.id,
+                "awaiting_input",
+                "需要补充一点信息，再继续构建。",
+              );
+            });
+            return;
+          }
+          const html = prepareHtml(data.html);
+          s.transaction(() => {
+            const fresh = s.get<Project>(
+              "SELECT * FROM projects WHERE id=?",
+              project.id,
+            )!;
+            if (
+              !this.live(run.id) ||
+              (!branchId && fresh.current_version !== run.base_version)
+            )
+              throw new Error("项目版本已变化，本次结果没有覆盖当前版本。");
+            const versionId = id();
+            const number = s.get<{ n: number }>(
+              "SELECT COALESCE(max(number),0)+1 n FROM versions WHERE project_id=?",
+              project.id,
+            )!.n;
+            s.exec(
+              "INSERT INTO versions(id,project_id,number,parent_id,restored_from,html,requirements,summary,assumptions,created_at,title,branch_id,source_node_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+              versionId,
+              project.id,
+              number,
+              run.base_version,
+              null,
+              html,
+              data.requirements,
+              data.summary,
+              JSON.stringify(data.assumptions),
+              now(),
+              data.title,
+              branchId || null,
+              run.workflow_node_id || null,
+            );
+            if (branchId && run.workflow_node_id) {
+              s.exec("UPDATE workflow_nodes SET kind='generation',status='completed',version_id=? WHERE id=?", versionId, run.workflow_node_id);
+              s.exec("UPDATE workflow_branches SET candidate_version_id=?,head_node_id=? WHERE id=?", versionId, run.workflow_node_id, branchId);
+              // Branch outputs keep their requirements on the immutable version; they do not rewrite the project baseline.
+              s.exec("INSERT INTO workflow_messages(id,project_id,branch_id,node_id,role,content,created_at) VALUES(?,?,?,?,?,?,?)", id(), project.id, branchId, run.workflow_node_id, "assistant", `${data.summary}\n\n网页已生成并完成格式与内容限制检查；请预览确认后采用。${data.assumptions.length ? "\n\n采用的默认值：\n" + data.assumptions.join("\n") : ""}`, now());
+            } else {
+              s.exec("UPDATE projects SET title=?,current_version=?,requirements=?,clarified=0 WHERE id=?", data.title, versionId, data.requirements, project.id);
+              s.message(
+              project.id,
+              "assistant",
+              `${data.summary}\n\n网页已生成，已检查格式与内容限制；请在预览中确认效果。${data.assumptions.length ? "\n\n采用的默认值：\n" + data.assumptions.join("\n") : ""}`,
+              run.id,
+              versionId,
+            );
+            }
+            s.event(run.id, "completed", "网页已保存，可以预览和继续修改。");
+          });
+          return;
+        } catch (error) {
+          if (attempt === 1)
+            throw new Error(
+              "自动修复后仍未得到符合要求的网页，已有版本已保留。请缩小需求后重试。",
+            );
+          const detail =
+            error instanceof Error && !("issues" in error)
+              ? error.message.slice(0, 300)
+              : "响应 JSON 格式不符合约定。";
+          s.event(
+            run.id,
+            "repairing",
+            "结果未通过检查，正在进行唯一的一次自动修复。",
+          );
+          // Avoid resending invalid oversized output: ask for a fresh, smaller response using the original context.
+          messages.push({
+            role: "user",
+            content: `上次输出未通过检查：${detail}。重新生成符合要求的完整 JSON；减小页面体积。`,
+          });
+        }
+      }
+    } catch (error) {
+      if (usageId)
+        s.exec("UPDATE usage SET status='unconfirmed' WHERE id=?", usageId);
+      if (this.live(run.id)) {
+        const safe = controller.signal.aborted
+          ? "本次生成超时，已有版本已保留，请稍后重试。"
+          : error instanceof Error
+            ? error.message
+            : "生成失败，请稍后重试。";
+        const message =
+          safe.includes("fetch") || safe.includes("JSON")
+            ? "模型连接或响应异常，已有版本已保留。"
+            : safe;
+        s.transaction(() => {
+          s.exec("UPDATE runs SET error=? WHERE id=?", message, run.id);
+          if (run.workflow_node_id) s.exec("UPDATE workflow_nodes SET status='failed' WHERE id=?", run.workflow_node_id);
+          s.event(run.id, "failed", message);
+          if (run.workflow_branch_id && run.workflow_node_id) s.exec("INSERT INTO workflow_messages(id,project_id,branch_id,node_id,role,content,created_at) VALUES(?,?,?,?,?,?,?)", id(), run.project_id, run.workflow_branch_id, run.workflow_node_id, "assistant", message, now());
+          else s.message(run.project_id, "assistant", message, run.id);
+        });
+      }
+    } finally {
+      clearTimeout(timer);
+      this.controllers.delete(run.id);
+    }
+  }
+  restore(project: Project, version: Version) {
+    return this.store.transaction(() => {
+      const s = this.store;
+      if (
+        s.get(
+          `SELECT id FROM runs WHERE project_id=? AND status IN ${activeStates}`,
+          project.id,
+        )
+      )
+        throw new HttpError(409, "请先完成或停止当前任务，再恢复版本。");
+      const fresh = s.get<Project>(
+        "SELECT * FROM projects WHERE id=?",
+        project.id,
+      )!;
+      const versionId = id();
+      const number = s.get<{ n: number }>(
+        "SELECT COALESCE(max(number),0)+1 n FROM versions WHERE project_id=?",
+        project.id,
+      )!.n;
+      const summary = `恢复自版本 ${version.number}`;
+      s.exec(
+        "INSERT INTO versions(id,project_id,number,parent_id,restored_from,html,requirements,summary,assumptions,created_at,title,branch_id,source_node_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        versionId,
+        project.id,
+        number,
+        fresh.current_version,
+        version.id,
+        version.html,
+        version.requirements,
+        summary,
+        version.assumptions,
+        now(),
+        version.title || fresh.title,
+        null,
+        null,
+      );
+      s.exec(
+        "UPDATE projects SET title=?,current_version=?,requirements=?,clarified=0 WHERE id=?",
+        version.title || fresh.title,
+        versionId,
+        version.requirements,
+        project.id,
+      );
+      s.message(
+        project.id,
+        "assistant",
+        `已恢复版本 ${version.number}，保存为版本 ${number}。之前的版本都已保留。`,
+        null,
+        versionId,
+      );
+      return versionId;
+    });
+  }
+}
