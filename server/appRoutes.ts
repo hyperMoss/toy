@@ -1,3 +1,5 @@
+import { discover } from "./discovery.js";
+import { topics, signals, type Topic } from "../shared/discovery.js";
 import type express from "express";
 import { z } from "zod";
 import { id, now, type Project } from "./store.js";
@@ -373,6 +375,28 @@ export function mountAppRoutes(
         return { task: tasks(p).find((t) => t.id === req.params.id) };
       }),
     );
+  });
+  app.post("/api/jev/research", async (req, res) => {
+    const p: Project = res.locals.project;
+    const d = z
+      .object({
+        branchId: key,
+        topic: z.enum(Object.keys(topics) as [Topic, ...Topic[]]),
+        tags: z.array(z.enum(signals)).max(signals.length),
+      })
+      .strict()
+      .parse(req.body);
+    rateLimit(p);
+    workspace(p, d.branchId);
+    const finish = reserve(p, "jev");
+    let ok = false;
+    try {
+      const result = await discover(d.topic, d.tags, config);
+      ok = result.remote;
+      res.json(result);
+    } finally {
+      finish(ok);
+    }
   });
   app.post("/api/jev/decide", async (req, res) => {
     const p: Project = res.locals.project,

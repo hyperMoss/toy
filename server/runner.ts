@@ -1,3 +1,4 @@
+import { grid, gridPrompt, gridOptions } from "./grid.js";
 import { appCodegenSystemPrompt } from "./model.js";
 import {
   appDefinitionSchema,
@@ -272,40 +273,57 @@ export class Runner {
         workflowNode?.kind === "app_generation" && branchId
           ? this.draft(project.id, branchId)
           : undefined;
-      const context = JSON.stringify({
-        request: run.prompt,
-        draftDefinition,
-        rules: draftDefinition?.rules,
-        appDefinition: version?.app_definition
-          ? JSON.parse(version.app_definition)
-          : null,
-        workflowMode: draftDefinition
-          ? "app_codegen"
-          : workflowNode?.kind === "discussion"
-            ? "discussion"
-            : "generate",
-        alreadyClarified,
-        requirements: version?.requirements || project.requirements,
-        currentHtml: version ? sourceHtml(version.html) : "",
-        recentConversation: branchId
-          ? s
-              .all(
-                "SELECT role,content FROM workflow_messages WHERE branch_id=? AND project_id=? ORDER BY created_at DESC,rowid DESC LIMIT 8",
-                branchId,
-                project.id,
-              )
-              .reverse()
-          : s
-              .all(
-                "SELECT role,content FROM messages WHERE project_id=? ORDER BY rowid DESC LIMIT 6",
-                project.id,
-              )
-              .reverse(),
-      });
+      const fresh =
+        !draftDefinition &&
+        workflowNode?.kind !== "discussion" &&
+        run.prompt.startsWith("【新建已确认】\n");
+      const gridConfig = fresh ? gridOptions(run.prompt) : undefined;
+      const context = JSON.stringify(
+        fresh
+          ? {
+              request: run.prompt,
+              workflowMode: "generate",
+              alreadyClarified: true,
+            }
+          : {
+              request: run.prompt,
+              draftDefinition,
+              rules: draftDefinition?.rules,
+              appDefinition: version?.app_definition
+                ? JSON.parse(version.app_definition)
+                : null,
+              workflowMode: draftDefinition
+                ? "app_codegen"
+                : workflowNode?.kind === "discussion"
+                  ? "discussion"
+                  : "generate",
+              alreadyClarified,
+              requirements: version?.requirements || project.requirements,
+              currentHtml: version ? sourceHtml(version.html) : "",
+              recentConversation: branchId
+                ? s
+                    .all(
+                      "SELECT role,content FROM workflow_messages WHERE branch_id=? AND project_id=? ORDER BY created_at DESC,rowid DESC LIMIT 8",
+                      branchId,
+                      project.id,
+                    )
+                    .reverse()
+                : s
+                    .all(
+                      "SELECT role,content FROM messages WHERE project_id=? ORDER BY rowid DESC LIMIT 6",
+                      project.id,
+                    )
+                    .reverse(),
+            },
+      );
       const messages = [
         {
           role: "system",
-          content: draftDefinition ? appCodegenSystemPrompt : systemPrompt,
+          content: gridConfig
+            ? gridPrompt
+            : draftDefinition
+              ? appCodegenSystemPrompt
+              : systemPrompt,
         },
         { role: "user", content: context },
       ];
@@ -349,12 +367,16 @@ export class Runner {
         if (!this.live(run.id, run.project_id)) return;
         if (controller.signal.aborted) throw new Error("timeout");
         s.event(run.id, "checking", "正在检查网页格式和允许的内容。");
+        let saving = false;
         try {
           if (result.truncated)
             throw new Error("输出被截断，请缩短网页并返回完整结果。");
-          const data = responseSchema.parse(
-            JSON.parse(result.content.replace(/^```(?:json)?\s*|\s*```$/g, "")),
-          );
+          const raw = result.content
+            .trim()
+            .replace(/^```(?:json)?\s*|\s*```$/gi, "");
+          const data = gridConfig
+            ? grid(raw, run.prompt, gridConfig)
+            : responseSchema.parse(JSON.parse(raw));
           if (
             draftDefinition &&
             !["deliver_app", "clarify"].includes(data.kind)
@@ -369,6 +391,7 @@ export class Runner {
               workflowNode?.kind !== "discussion"
             )
               throw new Error("讨论回复类型与当前步骤不匹配。");
+            saving = true;
             s.transaction(() => {
               s.exec(
                 "UPDATE workflow_nodes SET status='completed' WHERE id=? AND project_id=?",
@@ -400,6 +423,7 @@ export class Runner {
               throw new Error(
                 "已进行过澄清，请使用待补充信息生成网页，不要继续提问。",
               );
+            saving = true;
             s.transaction(() => {
               if (branchId && run.workflow_node_id) {
                 s.exec(
@@ -460,6 +484,7 @@ export class Runner {
           const bundle = definition ? compile(definition) : null;
           const html =
             data.kind === "deliver" ? prepareHtml(data.html) : bundle!.html;
+          saving = true;
           s.transaction(() => {
             const fresh = s.get<Project>(
               "SELECT * FROM projects WHERE id=?",
@@ -483,7 +508,7 @@ export class Runner {
               run.base_version,
               null,
               html,
-              data.requirements,
+              fresh ? run.prompt : data.requirements,
               data.summary,
               JSON.stringify(data.assumptions),
               now(),
@@ -541,7 +566,7 @@ export class Runner {
                 "UPDATE projects SET title=?,current_version=?,requirements=?,clarified=0 WHERE id=?",
                 data.title,
                 versionId,
-                data.requirements,
+                fresh ? run.prompt : data.requirements,
                 project.id,
               );
               s.message(
@@ -556,14 +581,31 @@ export class Runner {
           });
           return;
         } catch (error) {
+          if (saving)
+            throw new Error(
+              "保存结果失败，已有版本已保留。请刷新后检查版本记录。",
+            );
+          if (error instanceof Error && error.message === "草稿已变化")
+            throw error;
+          const detail =
+            error instanceof SyntaxError
+              ? "模型返回的结构化内容无法解析"
+              : error instanceof Error && "issues" in error
+                ? "模型返回的字段缺失或类型错误"
+                : error instanceof Error && error.message.startsWith("不支持 ")
+                  ? "页面含禁用属性，请用 addEventListener 绑定事件并移除外部资源"
+                  : error instanceof Error &&
+                      /^(输出被截断|需要包含 doctype|首版不支持 |首版链接|请使用内置图形|页面超过大小限制|返回类型与生成模式不符|必须完整保留|讨论回复类型)/.test(
+                        error.message,
+                      )
+                    ? error.message.slice(0, 120).replace(/。$/, "")
+                    : "生成内容未通过校验";
           if (attempt === 1)
             throw new Error(
-              "自动修复后仍未得到符合要求的网页，已有版本已保留。请缩小需求后重试。",
+              (attempt ? "自动修复后仍未通过检查。" : "") +
+                detail +
+                "。已有版本已保留，请调整需求后重试。",
             );
-          const detail =
-            error instanceof Error && !("issues" in error)
-              ? error.message.slice(0, 300)
-              : "响应 JSON 格式不符合约定。";
           s.event(
             run.id,
             "repairing",

@@ -119,6 +119,16 @@ test("voice staging and isolation", async ({ page: p, browser }) => {
   await click(p, "确认执行");
   await expect(button(p, "看板视图")).toBeVisible();
   expect(count).toBe(1);
+  await p.route("**/api/jev/research", (route) => {
+    expect(route.request().postDataJSON().topic).toBe("finance");
+    return route.abort();
+  });
+  await click(p, "按住说话");
+  await box.fill("做一个记账应用");
+  await click(p, "确认执行");
+  await click(p, "使用本地方案");
+  await expect(p.getByRole("button", { name: /流水速记/ })).toBeVisible();
+  await click(p, "取消搭建");
   await send(p, "这里");
   await expect(p.getByText(/请先移动一条职位/)).toBeVisible();
   expect((await state(p)).tasks).toHaveLength(0);
@@ -163,9 +173,23 @@ test("showcase restore and sandbox", async ({ page: p }) => {
     await click(p, "采用为当前作品");
     await expect(p.getByText(/尚未成为当前作品/)).toHaveCount(0);
   }
-  await generate("慢时光咖啡");
+  let searches = 0;
+  await p.route("**/api/jev/research", (route) => {
+    searches++;
+    return route.abort();
+  });
+  await p.getByLabel("描述你的网页或修改要求").fill("慢时光咖啡");
+  await click(p, "发送需求");
+  await click(p, "重试检索");
+  await click(p, "使用本地方案");
+  await p.getByRole("button", { name: /故事长页/ }).click();
+  await click(p, "下一步");
+  await click(p, "下一步");
+  await click(p, "确认并生成");
+  await click(p, "采用为当前作品");
   await expect(frame.locator("h1")).toContainText("慢时光咖啡");
   await generate("把背景改为绿色");
+  expect(searches).toBe(2);
   await expect(frame.locator("body")).toHaveCSS(
     "background-color",
     "rgb(220, 235, 221)",
@@ -309,4 +333,74 @@ test("MediaRecorder stops after 30 seconds and oversized audio never leaves the 
   await button(p, "结束录音").press("Enter");
   await expect(p.getByLabel("确认语音内容")).toHaveValue("切换到列表");
   expect(uploads).toBe(1);
+});
+
+import { plansFor } from "../../shared/discovery";
+test("new work follows selection, cancellation and confirmation before generation", async ({
+  page: p,
+}) => {
+  await guest(p);
+  const advances: string[] = [];
+  let searches = 0;
+  p.on("request", (r) => {
+    if (r.url().endsWith("/advance")) advances.push(r.postDataJSON().prompt);
+  });
+  await p.route("**/api/jev/research", (route) => {
+    searches++;
+    expect(route.request().postDataJSON().topic).toBe("merge");
+    return route.fulfill({
+      json: {
+        plans: plansFor("merge"),
+        sources: [
+          { title: "Puzzle", url: "https://en.wikipedia.org/wiki/Puzzle" },
+        ],
+        remote: true,
+      },
+    });
+  });
+  await send(p, "手机上用列表");
+  await expect(p.getByText(/调整布局/).first()).toBeVisible();
+  expect(searches).toBe(0);
+  const original = "做个2048游戏";
+  await send(p, original);
+  await expect(p.getByRole("link", { name: /Puzzle/ })).toHaveAttribute(
+    "href",
+    "https://en.wikipedia.org/wiki/Puzzle",
+  );
+  await click(p, "取消搭建");
+  await send(p, original);
+  await p.getByRole("button", { name: /相邻连线/ }).click();
+  await click(p, "上一步");
+  await p.getByRole("button", { name: /滑动方阵/ }).click();
+  await click(p, "滑动与方向键，4×5 棋盘");
+  await click(p, "下一步");
+  await click(p, "30 步挑战最高分");
+  await click(p, "深色霓虹");
+  await click(p, "下一步");
+  await expect(p.getByLabel("编辑原需求")).toHaveValue(original);
+  await p.getByLabel("使用快速方阵引擎").check();
+  expect(advances).toEqual([]);
+  await click(p, "确认并生成");
+  await expect.poll(() => advances.length).toBe(1);
+  for (const t of [original, "滑动方阵", "4×5", "30 步", "深色霓虹"])
+    expect(advances[0]).toContain(t);
+  expect(advances[0]).not.toContain("相邻连线");
+  const frame = p.frameLocator("iframe");
+  await expect(frame.locator("#board b")).toHaveCount(20);
+  await expect(frame.locator("meta[http-equiv]")).toHaveAttribute(
+    "content",
+    /connect-src 'none'/,
+  );
+  await frame.locator("#board").click();
+  await p.keyboard.press("ArrowLeft");
+  await expect(frame.locator("output")).toHaveText("4");
+  await frame.getByText("重新开始").click();
+  await expect(frame.locator("output")).toHaveText("0");
+  const box = (await frame.locator("#board").boundingBox())!;
+  await p.mouse.move(box.x + box.width - 30, box.y + 30);
+  await p.mouse.down();
+  await p.mouse.move(box.x + 20, box.y + 30);
+  await p.mouse.up();
+  await expect(frame.locator("output")).toHaveText("4");
+  expect(searches).toBe(2);
 });

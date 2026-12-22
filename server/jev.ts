@@ -1,3 +1,4 @@
+import { isGameRequest } from "../shared/gameIntent.js";
 import { z } from "zod";
 import {
   viewModeSchema,
@@ -25,6 +26,7 @@ const choice = z.enum([
   "kanban",
   "table",
   "showcase_html",
+  "interactive_html",
   "no_match",
   "create_rule",
   "try_once",
@@ -120,10 +122,11 @@ export async function decideWithJev(
           clarifyQuestion: "请先移动一条职位，或手动选择目标状态。",
         });
   };
+  const game = (!req.mode || req.mode === "view") && isGameRequest(text);
   const views = ["kanban", "table"];
   const layoutWords = /列表|表格|看板/;
   const negative = /不要|不想|别|不用|不需要|不是/;
-  if (layoutWords.test(text) && negative.test(text))
+  if (!game && layoutWords.test(text) && negative.test(text))
     return local("no_match", views);
   const command = text.replace(/[。！!，, ]+$/, "");
   if (
@@ -136,7 +139,8 @@ export async function decideWithJev(
     return local("undo_action");
   if (/^(先)?别保存(规则)?$/.test(command)) return local("try_once");
   if (
-    (negative.test(text) &&
+    (!game &&
+      negative.test(text) &&
       !(text.startsWith("不是") && correction && explicit)) ||
     /取消|算了/.test(text)
   )
@@ -150,6 +154,7 @@ export async function decideWithJev(
   const once = /这次|先试|别保存|只试|仅一次/.test(text);
 
   const view =
+    game ||
     req.mode === "view" ||
     (!req.mode &&
       !layout &&
@@ -219,7 +224,8 @@ export async function decideWithJev(
 
   const candidates: Choice[] = ["no_match"];
   if (view) {
-    if (/表格|列表|清单/.test(text)) candidates.unshift("table", "kanban");
+    if (game) candidates.unshift("interactive_html");
+    else if (/表格|列表|清单/.test(text)) candidates.unshift("table", "kanban");
     else if (/咖啡|作品集|展示|落地页|官网/.test(text))
       candidates.unshift("showcase_html");
     else if (tracking.test(text)) candidates.unshift("kanban", "table");
@@ -243,6 +249,7 @@ export async function decideWithJev(
       const labels: Partial<Record<Choice, string>> = {
         kanban: "按状态分列跟踪求职进度",
         table: "用清单、列表或表格跟踪职位",
+        interactive_html: "可实际操作的网页游戏或交互网页",
         showcase_html: "展示网页、作品集或落地页",
         no_match: "不符合其余选项",
       };
@@ -306,6 +313,8 @@ export async function decideWithJev(
               : JSON.parse(body.choices[0].message.content),
           );
         ok = true;
+        if (game && selectedId === "no_match")
+          return local("interactive_html", ["interactive_html"]);
         return {
           ...local(selectedId, candidates.slice(0, -1)),
           source: "remote",

@@ -1,3 +1,5 @@
+import { Discovery, research } from "./components/Discovery";
+import { newBrief } from "../shared/discovery";
 import {
   useCallback,
   useEffect,
@@ -357,13 +359,41 @@ export default function App() {
       setPending(false);
     }
   }
-  async function send(event?: FormEvent) {
+  const [planning, plan] = useState<{
+    text: string;
+    branchId: string;
+    initial: ReturnType<typeof research>;
+  }>();
+  function begin(text: string) {
+    if (busy || pending) return;
+    if (workflowBranch)
+      plan({
+        text,
+        branchId: workflowBranch,
+        initial: research(text, workflowBranch),
+      });
+  }
+  async function send(event?: FormEvent, confirmed?: string) {
     event?.preventDefault();
-    if (!draft.trim() || busy || pending) return;
+    if ((!confirmed && !draft.trim()) || busy || pending) return;
+    const branch = workflow?.branches.find((b) => b.id === workflowBranch);
+    const prior =
+      workflow?.nodes.filter((n) => n.branch_id === workflowBranch) ?? [];
+    if (
+      !confirmed &&
+      workflowBranch &&
+      ((!branch?.candidate_version_id &&
+        !prior.some((n) => n.kind !== "root")) ||
+        (newBrief(draft.trim()) &&
+          !prior.some((n) =>
+            n.prompt.startsWith("【新建已确认】\n" + draft.trim() + "\n方案："),
+          )))
+    )
+      return begin(draft.trim());
     setPending(true);
     setError("");
     setActivity("");
-    const prompt = draft.trim();
+    const prompt = confirmed ?? draft.trim();
     if (requestRef.current?.prompt !== prompt)
       requestRef.current = { prompt, key: crypto.randomUUID() };
     try {
@@ -714,6 +744,20 @@ export default function App() {
   const isOld = !!selected && !isCurrent && !isCandidate;
   return (
     <div className="app-shell">
+      {planning && planning.branchId === workflowBranch && (
+        <Discovery
+          {...planning}
+          cancel={() => plan(undefined)}
+          confirm={(prompt) => {
+            plan(undefined);
+            setMode("html");
+            setSelected(null);
+            setTab("chat");
+            setDraft(prompt);
+            void send(undefined, prompt);
+          }}
+        />
+      )}
       <aside className="sidebar">
         <Brand small />
         <div className="workspace-label">
@@ -1004,7 +1048,9 @@ export default function App() {
                 refresh={load}
                 generated={generated}
                 tab={tab}
-                html={() => {
+                research={begin}
+                html={(text) => {
+                  setDraft(text);
                   setMode("html");
                   setSelected(null);
                   setTab("chat");
@@ -1133,6 +1179,13 @@ export default function App() {
                       <button onClick={() => setHelp(true)}>了解</button>
                     </div>
                   )}
+                  {!error &&
+                    snapshot.run?.status === "failed" &&
+                    snapshot.run.error && (
+                      <div className="error-banner" role="alert">
+                        {snapshot.run.error}
+                      </div>
+                    )}
                   {error && (
                     <div className="error-banner" role="alert">
                       <span>{error}</span>
@@ -1172,6 +1225,21 @@ export default function App() {
                       <span className="model-label">
                         <span className="model-dot" /> {snapshot.service.model}
                       </span>
+                      {!busy && (
+                        <button
+                          type="button"
+                          className="button subtle"
+                          disabled={
+                            !draft.trim() ||
+                            pending ||
+                            !workflowBranch ||
+                            !snapshot.service.ready
+                          }
+                          onClick={() => begin(draft.trim())}
+                        >
+                          新建并检索
+                        </button>
+                      )}
                       {busy ? (
                         <button
                           type="button"

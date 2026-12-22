@@ -8,7 +8,7 @@ import { tmpdir } from "node:os";
 import { createApp } from "../server/app.js";
 import { readConfig } from "../server/config.js";
 import { Store, type Run } from "../server/db.js";
-import type { ModelCall } from "../server/model.js";
+import { modelCall, type ModelCall } from "../server/model.js";
 import { prepareHtml, sourceHtml } from "../server/html.js";
 
 const html = (title = "咖啡店") =>
@@ -192,6 +192,7 @@ test("one automatic repair then failure preserves the current version", async ()
   const before = (await ctx.a.get("/api/project")).body.project.current_version;
   const run = await generate(ctx, "修改主题");
   assert.equal(run.status, "failed");
+  assert.match(run.error ?? "", /结构化内容无法解析/);
   assert.equal(calls, 3);
   const after = (await ctx.a.get("/api/project")).body;
   assert.equal(after.project.current_version, before);
@@ -1104,4 +1105,148 @@ test("Groq-compatible ASR forwards the model and audio and preserves throttling"
   assert.match(requests[0].body, /name="file"; filename="speech\./);
   assert.match(requests[0].body, /name="model"\r\n\r\nwhisper-large-v3-turbo/);
   await audio(a).expect(429, { error: "语音转写服务限流，请稍后重试。" });
+});
+
+test("modelCall streams SSE chunks including split UTF-8, usage, and length truncation", async () => {
+  let mode: "stop" | "length" = "stop";
+  const server = createServer(async (req, res) => {
+    let body = "";
+    for await (const chunk of req) body += chunk;
+    const reqJson = JSON.parse(body);
+    assert.equal(reqJson.stream, true);
+    res.writeHead(200, { "Content-Type": "text/event-stream; charset=utf-8" });
+    const part1 = Buffer.from(
+      'data: {"choices":[{"delta":{"content":"{\\"name\\":\\"青',
+      "utf8",
+    );
+    const part2 = Buffer.from(
+      `岚\\"}"}}]}\r\nid: 0\r\n\r\ndata: {"choices":[{"delta":{},"finish_reason":"${mode}"}],"usage":{"total_tokens":42}}\r\n\r\ndata: [DONE]\r\n\r\n`,
+      "utf8",
+    );
+    // Split mid-UTF-8 character ("青" = E9 9D 92).
+    const splitAt = part1.length - 1;
+    res.write(part1.subarray(0, splitAt));
+    res.write(Buffer.concat([part1.subarray(splitAt), part2]));
+    res.end();
+  });
+  listeners.push(server);
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const addr = server.address();
+  assert.ok(addr && typeof addr === "object");
+  const call = modelCall({
+    ...readConfig(),
+    baseUrl: `http://127.0.0.1:${addr.port}`,
+    apiKey: "test-only",
+    model: "test-stream",
+  });
+  const ok = await call(
+    [{ role: "user", content: "hi" }],
+    new AbortController().signal,
+  );
+  assert.deepEqual(ok, {
+    content: '{"name":"青岚"}',
+    truncated: false,
+    usage: 42,
+  });
+  mode = "length";
+  const truncated = await call(
+    [{ role: "user", content: "hi" }],
+    new AbortController().signal,
+  );
+  assert.equal(truncated.truncated, true);
+});
+
+test("game creation offers only interactive HTML without changing tracker state", async () => {
+  for (const text of [
+    "做个2048游戏",
+    "做个原创数字合并游戏，每次点击自动计分",
+    "做个小游戏，手机上用列表展示分数",
+  ]) {
+    const result = await decideWithJev({ text });
+    assert.deepEqual(result, {
+      selectedId: "interactive_html",
+      source: "local_bounded",
+      options: ["interactive_html"],
+    });
+  }
+  assert.equal(
+    (await decideWithJev({ text: "游戏公司职位列表" })).selectedId,
+    "table",
+  );
+  assert.equal(
+    (await decideWithJev({ text: "不要做游戏" })).selectedId,
+    "no_match",
+  );
+});
+
+test("confirmed plans reach full generation and edits retain the chosen brief", async () => {
+  const prompt = "【新建已确认】\n做个原创数字合并游戏\n方案：滑动方阵";
+  const contexts: any[] = [];
+  const c = await setup(async (messages) => {
+    contexts.push(JSON.parse(messages[1].content));
+    return delivered("方阵");
+  });
+  assert.equal((await generate(c, prompt)).status, "completed");
+  assert.equal((await generate(c, "把背景换成深蓝")).status, "completed");
+  assert.equal(contexts[0].request, prompt);
+  assert.equal(contexts[1].requirements, prompt);
+  assert.match(contexts[1].currentHtml, /方阵/);
+  c.store.db.close();
+});
+
+test("HTML rejection identifies a forbidden attribute without exposing model output", async () => {
+  const c = await setup(async () => {
+    const r = delivered();
+    r.content = r.content.replace("<body>", "<body onprivate-marker='x'>");
+    return r;
+  });
+  const result = await generate(c);
+  assert.equal(result.status, "failed");
+  assert.match(result.error ?? "", /禁用属性/);
+  assert.doesNotMatch(result.error ?? "", /private-marker/);
+  c.store.db.close();
+});
+
+test("a storage failure never triggers a second paid model request", async () => {
+  let calls = 0;
+  const c = await setup(async () => {
+    calls++;
+    return delivered();
+  });
+  c.store.db.exec(
+    "CREATE TRIGGER fail_save BEFORE INSERT ON versions BEGIN SELECT RAISE(ABORT, 'private-marker'); END",
+  );
+  const run = await generate(c);
+  assert.equal(calls, 1);
+  assert.equal(run.status, "failed");
+  assert.match(run.error ?? "", /保存结果失败/);
+  assert.doesNotMatch(run.error ?? "", /private-marker/);
+  c.store.db.close();
+});
+
+test("research validates branch and rejects free text before reserving quota", async () => {
+  const c = await setup();
+  const branchId = (await c.a.get("/api/workflow/tree")).body.branches[0].id;
+  const data = { branchId, topic: "merge", tags: ["滑动"] };
+  await c.b
+    .post("/api/jev/research")
+    .set("Origin", origin)
+    .send(data)
+    .expect(404);
+  await c.a
+    .post("/api/jev/research")
+    .set("Origin", origin)
+    .send({ ...data, text: "private" })
+    .expect(400);
+  await c.a
+    .post("/api/jev/research")
+    .set("Origin", origin)
+    .send({ ...data, tags: ["private"] })
+    .expect(400);
+  assert.equal(
+    c.store.get<{ n: number }>("SELECT count(*) n FROM aux_usage")!.n,
+    0,
+  );
+  c.store.db.close();
 });

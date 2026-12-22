@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { newBrief } from "../../shared/discovery";
 import { api, type Version } from "../App";
 import {
   evaluateRulesOnStatusChange,
@@ -32,9 +33,10 @@ type Props = {
   restore: () => void;
   adopt: () => void;
   refresh: () => Promise<void>;
+  research: (text: string) => void;
   generated: (node: string) => void;
   tab: string;
-  html: () => void;
+  html: (text: string) => void;
   asr: boolean;
   busy: boolean;
   error?: string | null;
@@ -53,6 +55,7 @@ const sources = {
   local_bounded: "本地快速决策",
 };
 export function AppWorkbench(p: Props) {
+  const [requestText, setRequestText] = useState("");
   const { branchId, version, candidate, old } = p;
   const [state, set] = useState<State>(),
     [trial, copy] = useState<Data>(),
@@ -151,6 +154,7 @@ export function AppWorkbench(p: Props) {
     pick(undefined);
   }
   function send(text: string, utteranceId?: string) {
+    if (newBrief(text.trim())) return p.research(text.trim());
     void run(async () => {
       const { decision: d, stateHint } = await write<{
         decision: JevDecision;
@@ -166,6 +170,7 @@ export function AppWorkbench(p: Props) {
       const names = {
         kanban: "看板",
         table: "列表",
+        interactive_html: "交互网页游戏",
         showcase_html: "展示网页",
         no_match: "请手动选择",
         create_rule: "确认自动化规则",
@@ -181,6 +186,7 @@ export function AppWorkbench(p: Props) {
         ...f.slice(-3),
         text + " · " + sources[d.source] + " · " + names[d.selectedId],
       ]);
+      setRequestText(text);
       focus(d);
       if (d.targetStatus) select(d.targetStatus, d.recordId);
       if (d.selectedId === "kanban" || d.selectedId === "table")
@@ -264,6 +270,29 @@ export function AppWorkbench(p: Props) {
     disabled: waiting || old || p.busy,
   };
   const choice = decision?.selectedId;
+  if (decision?.selectedId === "interactive_html") {
+    return (
+      <div className="bench">
+        <section className="control visible">
+          <h2>一起搭建</h2>
+          <p>{feed.at(-1)}</p>
+          <fieldset disabled={waiting || p.busy}>
+            <div className="sheet">
+              <button onClick={() => p.research(requestText)}>
+                检索游戏方向
+              </button>
+              <button onClick={() => focus(undefined)}>取消</button>
+            </div>
+          </fieldset>
+        </section>
+        <section className="surface">
+          <h2>交互网页游戏</h2>
+          <p>{requestText}</p>
+          <p>可在网页预览中操作，也可下载后离线游玩。</p>
+        </section>
+      </div>
+    );
+  }
   return (
     <div className="bench">
       <section className={"control " + (p.tab === "chat" ? "visible" : "")}>
@@ -338,14 +367,18 @@ export function AppWorkbench(p: Props) {
                 ) : choice === "showcase_html" ? (
                   <>
                     展示网页适合介绍内容，工作台可以持续跟踪数据。
-                    <button onClick={p.html}>切换到展示网页模式</button>
+                    <button onClick={() => p.html(requestText)}>
+                      切换到展示网页模式
+                    </button>
                   </>
                 ) : choice === "no_match" ? (
                   <>
                     请选择一种方式
                     <button onClick={() => view("kanban")}>看板视图</button>
                     <button onClick={() => view("table")}>列表视图</button>
-                    <button onClick={p.html}>切换展示网页</button>
+                    <button onClick={() => p.html(requestText)}>
+                      切换展示网页
+                    </button>
                   </>
                 ) : (
                   <>

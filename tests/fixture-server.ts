@@ -21,31 +21,33 @@ const provider = createServer(async (req, res) => {
         {
           message: {
             content: JSON.stringify(
-              context.workflowMode === "app_codegen"
-                ? {
-                    kind: "deliver_app",
-                    title: context.draftDefinition.name,
-                    appDefinition: {
-                      ...context.draftDefinition,
-                      theme: {
-                        accent: "#346655",
-                        surface: "#eef5ef",
-                        cardBg: "#fff",
+              requestText.endsWith("生成方式：方阵引擎")
+                ? { name: "青岚", spawn: 3, bonus: "multi", hue: 150 }
+                : context.workflowMode === "app_codegen"
+                  ? {
+                      kind: "deliver_app",
+                      title: context.draftDefinition.name,
+                      appDefinition: {
+                        ...context.draftDefinition,
+                        theme: {
+                          accent: "#346655",
+                          surface: "#eef5ef",
+                          cardBg: "#fff",
+                        },
                       },
+                      summary: "生成求职应用",
+                      requirements: requestText,
+                      assumptions: [],
+                      codeNotes: "保留规则和视图",
+                    }
+                  : {
+                      kind: "deliver",
+                      title,
+                      html,
+                      summary: "已更新咖啡店展示页。",
+                      requirements: "独立咖啡店展示页，地址待补充",
+                      assumptions: ["地址与营业时间待补充"],
                     },
-                    summary: "生成求职应用",
-                    requirements: requestText,
-                    assumptions: [],
-                    codeNotes: "保留规则和视图",
-                  }
-                : {
-                    kind: "deliver",
-                    title,
-                    html,
-                    summary: "已更新咖啡店展示页。",
-                    requirements: "独立咖啡店展示页，地址待补充",
-                    assumptions: ["地址与营业时间待补充"],
-                  },
             ),
           },
           finish_reason: "stop",

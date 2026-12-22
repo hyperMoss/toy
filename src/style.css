@@ -2038,3 +2038,55 @@ a svg {
     grid-template-columns: repeat(3, 1fr);
   }
 }
+
+.discovery {
+  width: min(540px, 94vw);
+  color: #203728;
+  overflow-wrap: anywhere;
+  line-height: 1.6;
+  font-size: 14px;
+}
+.discovery::backdrop {
+  background: #20372855;
+  backdrop-filter: blur(4px);
+}
+.discovery a {
+  display: block;
+  color: #286246;
+}
+.discovery button {
+  border: 1px solid #d7e4db;
+  padding: 9px 13px;
+  margin: 4px;
+  border-radius: 10px;
+}
+.discovery button[aria-pressed="true"] {
+  background: #e2f2e6;
+  border-color: #41835e;
+  color: #194c31;
+}
+.discovery .direction {
+  display: block;
+  width: 100%;
+  text-align: left;
+  margin: 9px 0;
+}
+.discovery strong {
+  display: block;
+  font-size: 16px;
+}
+.discovery textarea {
+  display: block;
+  width: 100%;
+  min-height: 84px;
+  padding: 12px;
+  margin: 14px 0;
+  border-radius: 10px;
+  border: 1px solid #ccd8d0;
+  font: inherit;
+}
+.discovery footer {
+  display: flex;
+  justify-content: space-between;
+  margin-top: 18px;
+}
