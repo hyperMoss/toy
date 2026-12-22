@@ -9,3 +9,6 @@ test-results/
 playwright-report/
 *.log
 .DS_Store
+
+.wrangler/
+.dev.vars*

@@ -21,7 +21,6 @@ import {
   FileCode2,
   GitBranch,
   History,
-  LayoutTemplate,
   LoaderCircle,
   LogOut,
   MessageSquare,
@@ -35,7 +34,9 @@ import {
   X,
 } from "lucide-react";
 
-function GitBranchIcon() { return <GitBranch size={18} />; }
+function GitBranchIcon() {
+  return <GitBranch size={18} />;
+}
 
 type Run = { id: string; status: string; error: string | null };
 type Message = {
@@ -46,14 +47,28 @@ type Message = {
   created_at: string;
 };
 type VersionInfo = {
+  adopted_at: string | null;
+  app_mode: "html" | "app";
+  branch_id?: string | null;
   id: string;
   number: number;
   summary: string;
   created_at: string;
 };
-type Version = VersionInfo & { html: string; requirements: string; branch_id?: string | null };
+export type Version = VersionInfo & {
+  app_definition: string | null;
+  verification_report: string | null;
+  html: string;
+  requirements: string;
+  branch_id?: string | null;
+};
 type Snapshot = {
-  project: { id: string; title: string; current_version: string | null; baseline_revision?: number };
+  project: {
+    id: string;
+    title: string;
+    current_version: string | null;
+    baseline_revision?: number;
+  };
   messages: Message[];
   versions: VersionInfo[];
   run: Run | null;
@@ -62,11 +77,32 @@ type Snapshot = {
     reason: string | null;
     model: string;
     dailyRemaining: number;
+    asrConfigured: boolean;
   };
 };
-type WorkflowNode = { id: string; branch_id: string; parent_id: string | null; kind: string; status: string; prompt: string; version_id: string | null };
-type WorkflowBranch = { id: string; name: string; source_node_id: string | null; head_node_id: string | null; candidate_version_id: string | null };
-type WorkflowMessage = { id: string; node_id: string; role: string; content: string; created_at: string };
+type WorkflowNode = {
+  id: string;
+  branch_id: string;
+  parent_id: string | null;
+  kind: string;
+  status: string;
+  prompt: string;
+  version_id: string | null;
+};
+type WorkflowBranch = {
+  id: string;
+  name: string;
+  source_node_id: string | null;
+  head_node_id: string | null;
+  candidate_version_id: string | null;
+};
+type WorkflowMessage = {
+  id: string;
+  node_id: string;
+  role: string;
+  content: string;
+  created_at: string;
+};
 const busyStates = [
   "accepted",
   "generating",
@@ -117,7 +153,10 @@ class ApiError extends Error {
     super(message);
   }
 }
-async function api<T>(path: string, options: RequestInit = {}): Promise<T> {
+export async function api<T>(
+  path: string,
+  options: RequestInit = {},
+): Promise<T> {
   const response = await fetch(`/api${path}`, {
     ...options,
     headers: { "Content-Type": "application/json", ...options.headers },
@@ -148,7 +187,30 @@ function relativeDate(value: string) {
   }).format(new Date(value));
 }
 
+import { AppWorkbench } from "./components/AppWorkbench";
 export default function App() {
+  const [mode, setMode] = useState<"html" | "app">("app");
+  const [drawer, setDrawer] = useState(false);
+  const generating = useRef<string | null>(null);
+  function preview(id: string) {
+    const v = snapshot?.versions.find((v) => v.id === id);
+    const branch = workflow?.branches.find(
+      (b) => b.candidate_version_id === id,
+    );
+    if (branch) {
+      setWorkflowBranch(branch.id);
+      setWorkflowNode(branch.head_node_id);
+    }
+    setMode(v?.app_mode ?? "html");
+    setSelected(id);
+    setDrawer(false);
+    setTab("preview");
+  }
+  function generated(node: string) {
+    generating.current = node;
+    setWorkflowNode(node);
+    void load();
+  }
   const [snapshot, setSnapshot] = useState<Snapshot | null>(null);
   const [booting, setBooting] = useState(true);
   const [code, setCode] = useState("");
@@ -160,12 +222,18 @@ export default function App() {
   const [selected, setSelected] = useState<string | null>(null);
   const [version, setVersion] = useState<Version | null>(null);
   const [device, setDevice] = useState<"desktop" | "mobile">("desktop");
-  const [tab, setTab] = useState<"chat" | "preview" | "workflow">("workflow");
-  const [workflow, setWorkflow] = useState<{ branches: WorkflowBranch[]; nodes: WorkflowNode[]; baselineRevision: number } | null>(null);
+  const [tab, setTab] = useState<"chat" | "preview">("preview");
+  const [workflow, setWorkflow] = useState<{
+    branches: WorkflowBranch[];
+    nodes: WorkflowNode[];
+    baselineRevision: number;
+  } | null>(null);
   const [workflowBranch, setWorkflowBranch] = useState<string | null>(null);
   const [workflowNode, setWorkflowNode] = useState<string | null>(null);
-  const [workflowMessages, setWorkflowMessages] = useState<WorkflowMessage[]>([]);
-  const [previewedCandidate, setPreviewedCandidate] = useState<string | null>(null);
+  const [workflowMessages, setWorkflowMessages] = useState<WorkflowMessage[]>(
+    [],
+  );
+
   const [reload, setReload] = useState(0);
   const [activity, setActivity] = useState("");
   const chatEnd = useRef<HTMLDivElement>(null);
@@ -176,11 +244,34 @@ export default function App() {
     try {
       const data = await api<Snapshot>("/project");
       setSnapshot(data);
-      const tree = await api<{ branches: WorkflowBranch[]; nodes: WorkflowNode[]; baselineRevision: number }>("/workflow/tree");
+      const tree = await api<{
+        branches: WorkflowBranch[];
+        nodes: WorkflowNode[];
+        baselineRevision: number;
+      }>("/workflow/tree");
       setWorkflow(tree);
-      if (!workflowBranch && tree.branches[0]) setWorkflowBranch(tree.branches[0].id);
-      if (!workflowNode && tree.branches[0]) setWorkflowNode(tree.branches[0].head_node_id);
+      const active = data.versions.find(
+        (v) => v.id === data.project.current_version,
+      );
+      const initial =
+        tree.branches.find((b) => b.id === active?.branch_id) ??
+        tree.branches[0];
+      if (!workflowBranch && initial) setWorkflowBranch(initial.id);
+      const candidate = tree.nodes.find(
+        (n) => n.id === generating.current,
+      )?.version_id;
+      if (candidate) {
+        generating.current = null;
+        setSelected(candidate);
+        setMode(
+          data.versions.find((v) => v.id === candidate)?.app_mode ?? "html",
+        );
+        setDrawer(false);
+        setTab("preview");
+      }
+      if (!workflowNode && initial) setWorkflowNode(initial.head_node_id);
       if (current.current !== data.project.current_version) {
+        setMode(active?.app_mode ?? "app");
         current.current = data.project.current_version;
         setSelected(data.project.current_version);
       }
@@ -193,9 +284,13 @@ export default function App() {
   }, [workflowBranch, workflowNode]);
   useEffect(() => {
     if (!workflowBranch) return;
-    api<{ messages: WorkflowMessage[] }>(`/workflow/branches/${workflowBranch}/messages`)
+    api<{ messages: WorkflowMessage[] }>(
+      `/workflow/branches/${workflowBranch}/messages`,
+    )
       .then((data) => setWorkflowMessages(data.messages))
-      .catch((e) => setError(e instanceof Error ? e.message : "读取方案讨论失败"));
+      .catch((e) =>
+        setError(e instanceof Error ? e.message : "读取方案讨论失败"),
+      );
   }, [workflowBranch, workflow?.nodes.length]);
   useEffect(() => {
     void load();
@@ -205,6 +300,7 @@ export default function App() {
       if (event.key === "Escape") {
         setHistory(false);
         setHelp(false);
+        setDrawer(false);
       }
     };
     window.addEventListener("keydown", escape);
@@ -272,9 +368,17 @@ export default function App() {
       requestRef.current = { prompt, key: crypto.randomUUID() };
     try {
       if (workflowBranch) {
-        const result = await api<{ nodeId: string }>(`/workflow/branches/${workflowBranch}/advance`, {
-          method: "POST", body: JSON.stringify({ prompt, requestKey: requestRef.current.key }),
-        });
+        const result = await api<{ nodeId: string }>(
+          `/workflow/branches/${workflowBranch}/advance`,
+          {
+            method: "POST",
+            body: JSON.stringify({
+              prompt,
+              requestKey: requestRef.current.key,
+            }),
+          },
+        );
+        generating.current = result.nodeId;
         setWorkflowNode(result.nodeId);
         requestRef.current = null;
         setDraft("");
@@ -298,46 +402,94 @@ export default function App() {
     if (!workflowNode || !draft.trim()) return;
     setPending(true);
     try {
-      await api(`/workflow/nodes/${workflowNode}/messages`, { method: "POST", body: JSON.stringify({ content: draft.trim() }) });
+      await api(`/workflow/nodes/${workflowNode}/messages`, {
+        method: "POST",
+        body: JSON.stringify({ content: draft.trim() }),
+      });
       setDraft("");
-      const data = await api<{ messages: WorkflowMessage[] }>(`/workflow/branches/${workflowBranch}/messages`);
+      const data = await api<{ messages: WorkflowMessage[] }>(
+        `/workflow/branches/${workflowBranch}/messages`,
+      );
       setWorkflowMessages(data.messages);
-    } catch (e) { setError(e instanceof Error ? e.message : "保存讨论失败"); }
-    finally { setPending(false); }
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "保存讨论失败");
+    } finally {
+      setPending(false);
+    }
   }
   async function askNodeAI() {
     if (!workflowNode || !workflowBranch || !draft.trim()) return;
     const content = draft.trim();
     setPending(true);
     try {
-      const result = await api<{ nodeId: string }>(`/workflow/nodes/${workflowNode}/replies`, { method: "POST", body: JSON.stringify({ content, requestKey: crypto.randomUUID() }) });
-      setWorkflowNode(result.nodeId); setDraft(""); await load();
-    } catch (e) { setError(e instanceof Error ? e.message : "AI 回复失败"); }
-    finally { setPending(false); }
+      const result = await api<{ nodeId: string }>(
+        `/workflow/nodes/${workflowNode}/replies`,
+        {
+          method: "POST",
+          body: JSON.stringify({ content, requestKey: crypto.randomUUID() }),
+        },
+      );
+      setWorkflowNode(result.nodeId);
+      setDraft("");
+      await load();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "AI 回复失败");
+    } finally {
+      setPending(false);
+    }
   }
   async function forkBranch() {
     if (!workflowNode) return;
-    const name = window.prompt("给新方案起个名字", `方案 ${String.fromCharCode(65 + (workflow?.branches.length || 0))}`);
+    const name = window.prompt(
+      "给新方案起个名字",
+      `方案 ${String.fromCharCode(65 + (workflow?.branches.length || 0))}`,
+    );
     if (!name?.trim()) return;
     setPending(true);
     try {
-      const result = await api<{ branchId: string; nodeId: string }>("/workflow/branches", { method: "POST", body: JSON.stringify({ sourceNodeId: workflowNode, name: name.trim() }) });
-      await load(); setWorkflowBranch(result.branchId); setWorkflowNode(result.nodeId);
-    } catch (e) { setError(e instanceof Error ? e.message : "创建分支失败"); }
-    finally { setPending(false); }
-  }
-  async function adoptCandidate() {
-    const candidate = workflow?.branches.find((branch) => branch.id === workflowBranch)?.candidate_version_id;
-    if (!candidate || !workflow) return;
-    if (previewedCandidate !== candidate) {
-      setSelected(candidate); setTab("preview"); setPreviewedCandidate(candidate); return;
+      const result = await api<{ branchId: string; nodeId: string }>(
+        "/workflow/branches",
+        {
+          method: "POST",
+          body: JSON.stringify({
+            sourceNodeId: workflowNode,
+            name: name.trim(),
+          }),
+        },
+      );
+      await load();
+      setWorkflowBranch(result.branchId);
+      setWorkflowNode(result.nodeId);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "创建分支失败");
+    } finally {
+      setPending(false);
     }
+  }
+  async function adoptCandidate(id?: string) {
+    const candidate =
+      id ??
+      workflow?.branches.find((branch) => branch.id === workflowBranch)
+        ?.candidate_version_id;
+    if (!candidate || !workflow) return;
+
     setPending(true);
     try {
-      await api(`/workflow/versions/${candidate}/adopt`, { method: "POST", body: JSON.stringify({ expectedBaselineRevision: workflow.baselineRevision }) });
-      await load(); setSelected(candidate); setTab("preview");
-    } catch (e) { setError(e instanceof Error ? e.message : "采用方案失败"); }
-    finally { setPending(false); }
+      await api(`/workflow/versions/${candidate}/adopt`, {
+        method: "POST",
+        body: JSON.stringify({
+          expectedBaselineRevision: workflow.baselineRevision,
+        }),
+      });
+      setDrawer(false);
+      await load();
+      setSelected(candidate);
+      setTab("preview");
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "采用方案失败");
+    } finally {
+      setPending(false);
+    }
   }
   async function stop() {
     if (!snapshot?.run) return;
@@ -355,7 +507,14 @@ export default function App() {
     if (!selected || busy) return;
     setPending(true);
     try {
-      await api(`/versions/${selected}/restore`, { method: "POST" });
+      const restored = await api<{
+        id: string;
+        branchId: string;
+        nodeId: string;
+      }>(`/versions/${selected}/restore`, { method: "POST" });
+      setWorkflowBranch(restored.branchId);
+      setWorkflowNode(restored.nodeId);
+      setSelected(restored.id);
       await load();
     } catch (e) {
       setError((e as Error).message);
@@ -369,6 +528,13 @@ export default function App() {
       setSnapshot(null);
       setSelected(null);
       current.current = null;
+      setWorkflowBranch(null);
+      setWorkflowNode(null);
+      setWorkflow(null);
+      setMode("app");
+      setDraft("");
+      setWorkflowMessages([]);
+      generating.current = null;
       setError("");
     } catch (e) {
       setError((e as Error).message);
@@ -479,6 +645,23 @@ export default function App() {
                 )}
               </button>
             </form>
+            <button
+              className="primary login-submit"
+              disabled={pending}
+              onClick={async () => {
+                setPending(true);
+                try {
+                  await api("/guest", { method: "POST" });
+                  await load();
+                } catch (e) {
+                  setError((e as Error).message);
+                } finally {
+                  setPending(false);
+                }
+              }}
+            >
+              免注册立即体验
+            </button>
             <div className="login-note">
               <ShieldCheck size={17} />
               <span>
@@ -487,7 +670,7 @@ export default function App() {
                 再次输入相同邀请码，即可继续创作。
               </span>
             </div>
-            <div className="login-bottom">目前仅向少量受邀创作者开放</div>
+            <div className="login-bottom">访客体验使用独立空间</div>
           </section>
         </div>
         <footer>
@@ -496,8 +679,39 @@ export default function App() {
       </main>
     );
 
-  const isCandidate = !!version?.branch_id;
-  const isOld = !!selected && selected !== snapshot.project.current_version && !isCandidate;
+  const isCurrent =
+    !!version && version.id === snapshot.project.current_version;
+  const isCandidate =
+    !!version &&
+    !isCurrent &&
+    !version.adopted_at &&
+    !!workflow?.branches.some((b) => b.candidate_version_id === version.id);
+  const modes = (
+    <div className="modes">
+      {(["app", "html"] as const).map((m) => (
+        <button
+          key={m}
+          aria-pressed={mode === m}
+          onClick={() => {
+            if (m !== mode) {
+              setSelected(
+                snapshot.versions.find(
+                  (v) =>
+                    v.app_mode === m &&
+                    v.id === snapshot.project.current_version,
+                )?.id ?? null,
+              );
+            }
+            setMode(m);
+            setTab("preview");
+          }}
+        >
+          {m === "app" ? "应用工作台" : "展示网页"}
+        </button>
+      ))}
+    </div>
+  );
+  const isOld = !!selected && !isCurrent && !isCandidate;
   return (
     <div className="app-shell">
       <aside className="sidebar">
@@ -505,12 +719,11 @@ export default function App() {
         <div className="workspace-label">
           个人工作空间 <ChevronDown size={14} />
         </div>
-        <button className={`nav-item ${tab === "chat" ? "active" : ""}`} onClick={() => setTab("chat")}>
-          <LayoutTemplate size={18} /> 工作台 <span className="nav-key">⌘</span>
-        </button>
-        <button className={`nav-item ${tab === "workflow" ? "active" : ""}`} onClick={() => setTab("workflow")}>
-          <GitBranchIcon /> 生成步骤
-        </button>
+        {modes}
+        <button className="nav-item" onClick={() => setDrawer(true)}>
+          <GitBranchIcon />
+          步骤历史
+        </button>{" "}
         <button className="nav-item" onClick={() => setHistory(true)}>
           <History size={18} /> 版本历史{" "}
           <span className="count">{snapshot.versions.length}</span>
@@ -556,17 +769,13 @@ export default function App() {
       </aside>
       <div className="main-shell">
         <header className="topbar">
-          <div className="breadcrumb">
-            <span className="mobile-brand">
-              <Atom size={22} />
-            </span>
-            <span className="muted">工作空间</span>
-            <ChevronRight size={14} />
-            <strong>{snapshot.project.title}</strong>
-            <span className="private-label">
-              <ShieldCheck size={12} /> 私密
-            </span>
-          </div>
+          {modes}
+          <button
+            className="button subtle steps"
+            onClick={() => setDrawer(true)}
+          >
+            分支步骤
+          </button>{" "}
           <div className="top-actions">
             <span className={`status-pill ${busy ? "working" : ""}`}>
               <i />
@@ -580,7 +789,7 @@ export default function App() {
               <History size={15} />
               <span>历史</span>
             </button>
-              <a
+            <a
               className={`button download ${!selected ? "disabled" : ""}`}
               href={selected ? `/api/versions/${selected}/download` : undefined}
               aria-disabled={!selected}
@@ -598,12 +807,17 @@ export default function App() {
           </div>
         </header>
         <div className="mobile-tabs">
-          <button className={tab === "workflow" ? "active" : ""} onClick={() => setTab("workflow")}><GitBranchIcon /> 步骤</button>
+          <button
+            className={drawer ? "active" : ""}
+            onClick={() => setDrawer(true)}
+          >
+            <GitBranchIcon /> 步骤
+          </button>
           <button
             className={tab === "chat" ? "active" : ""}
             onClick={() => setTab("chat")}
           >
-            <MessageSquare size={15} /> 对话
+            <MessageSquare size={15} /> 控制
           </button>
           <button
             className={tab === "preview" ? "active" : ""}
@@ -613,333 +827,545 @@ export default function App() {
           </button>
         </div>
         <main className="workspace">
-          <section className={`workflow-panel ${tab === "workflow" ? "mobile-visible" : ""}`}>
-            <div className="workflow-title"><div><strong>生成步骤</strong><small>方案互相独立，采用后才更新当前作品</small></div><button className="button subtle" disabled={pending || !workflowNode} onClick={() => void forkBranch()}>＋ 新建分支</button></div>
-            <div className="branch-switcher">{workflow?.branches.map((branch) => <button key={branch.id} className={workflowBranch === branch.id ? "active" : ""} onClick={() => { setWorkflowBranch(branch.id); setWorkflowNode(branch.head_node_id); }}>{branch.name}{branch.candidate_version_id && <span>{branch.candidate_version_id === snapshot.project.current_version ? "当前" : "候选"}</span>}</button>)}</div>
-            <div className="workflow-tree">{workflow?.branches.filter((branch) => branch.id === workflowBranch).map((branch) => <div key={branch.id}>
-              {workflow?.nodes.filter((node) => node.branch_id === branch.id).map((node, index) => <button key={node.id} className={`workflow-node ${workflowNode === node.id ? "selected" : ""}`} style={{ marginLeft: `${Math.min(index, 4) * 14}px` }} onClick={() => setWorkflowNode(node.id)}><span className={`node-state ${node.status}`} /> <span>{node.kind === "root" ? "项目起点" : node.kind === "fork" ? "分支起点" : node.kind === "discussion" ? "节点讨论" : "网页生成"}</span><small>{node.status === "completed" ? "已完成" : node.status === "running" || node.status === "accepted" ? "进行中" : node.status === "failed" ? "失败" : "待执行"}</small></button>)}
-              <div className="workflow-next">预计：预览确认 → 保存方案</div>
-              {branch.candidate_version_id && branch.candidate_version_id !== snapshot.project.current_version && <><button className="button subtle adopt-button" onClick={() => { setSelected(branch.candidate_version_id); setTab("preview"); setPreviewedCandidate(branch.candidate_version_id); }}>预览候选网页</button><button className="primary adopt-button" disabled={pending || busy || previewedCandidate !== branch.candidate_version_id} onClick={() => void adoptCandidate()}>采用为当前作品</button></>}
-            </div>)}</div>
-            <div className="workflow-discussion"><strong>节点讨论</strong><small>讨论不会自动修改网页；需要改动时，使用下方“生成候选”。</small>{workflowMessages.filter((m) => !workflowNode || m.node_id === workflowNode).map((message) => <article key={message.id} className={message.role}>{message.content}</article>)}</div>
-            <div className="workflow-composer"><textarea value={draft} onChange={(e) => setDraft(e.target.value)} placeholder="讨论这个步骤，或描述要生成的修改…" rows={3} /><div><button className="button subtle" disabled={!draft.trim() || pending || !snapshot.service.ready} onClick={() => void askNodeAI()}>询问 AI</button><button className="button subtle" disabled={!draft.trim() || pending} onClick={() => void discussNode()}>仅记录</button><button className="primary" disabled={!draft.trim() || pending || !snapshot.service.ready} onClick={() => void send()}>生成候选</button></div></div>
-          </section>
-          <section
-            className={`chat-panel ${tab === "chat" ? "mobile-visible" : ""}`}
-          >
-            <div className="panel-heading">
-              <span>
-                <span className="assistant-mark">
-                  <Atom size={17} />
-                </span>{" "}
-                构建助手
-              </span>
-              <span className="small-muted">与你一起，把想法变成现实</span>
-            </div>
-            <div className="conversation">
-              {snapshot.messages.length === 0 ? (
-                <div className="chat-welcome">
-                  <span className="welcome-icon">
-                    <WandSparkles size={24} />
-                  </span>
-                  <h2>
-                    你好，创作者 <span>✳</span>
-                  </h2>
-                  <p>今天，想做点什么？</p>
-                  <div className="assistant-intro">
-                    描述你想要的网页，我会帮你构建。
-                    <br />
-                    你可以随时预览、修改，或回到之前的版本。
-                  </div>
-                  <div className="suggestion-list">
-                    {examples.map((example) => (
-                      <button
-                        key={example.type}
-                        onClick={() => {
-                          setDraft(example.text);
-                          input.current?.focus();
-                        }}
-                      >
-                        <example.icon size={17} />
-                        <span>{example.title}</span>
-                        <ArrowUp size={14} />
-                      </button>
-                    ))}
-                  </div>
-                </div>
-              ) : (
-                snapshot.messages.map((message) => (
-                  <div className={`message ${message.role}`} key={message.id}>
-                    {message.role === "assistant" && (
-                      <div className="message-author">
-                        <span className="assistant-mark">
-                          <Atom size={15} />
-                        </span>{" "}
-                        toy <span>构建助手</span>
-                      </div>
-                    )}
-                    <div className="message-content">{message.content}</div>
-                    {message.version_id && (
-                      <button
-                        className={`version-card ${selected === message.version_id ? "selected" : ""}`}
-                        onClick={() => {
-                          setSelected(message.version_id);
-                          setTab("preview");
-                        }}
-                      >
-                        <span className="version-icon">
-                          <FileCode2 size={18} />
-                        </span>
-                        <span>
-                          <strong>
-                            版本{" "}
-                            {
-                              snapshot.versions.find(
-                                (v) => v.id === message.version_id,
-                              )?.number
-                            }
-                          </strong>
-                          <small>查看网页 · 已保存</small>
-                        </span>
-                        <ArrowRight size={15} />
-                      </button>
-                    )}
-                  </div>
-                ))
-              )}
-              {busy && (
-                <div className="activity-card" role="status">
-                  <LoaderCircle size={16} className="spin" />
+          {drawer && (
+            <div className="modal-backdrop" onClick={() => setDrawer(false)}>
+              <section
+                role="dialog"
+                aria-label="步骤与分支"
+                className="workflow-panel mobile-visible"
+                onClick={(e) => e.stopPropagation()}
+              >
+                <button className="button" onClick={() => setDrawer(false)}>
+                  关闭步骤
+                </button>
+                <div className="workflow-title">
                   <div>
-                    <strong>{labels[snapshot.run!.status]}</strong>
-                    <p>{activity || "需求已收到，正在准备。"}</p>
+                    <strong>生成步骤</strong>
+                    <small>方案互相独立，采用后才更新当前作品</small>
                   </div>
-                </div>
-              )}
-              <div ref={chatEnd} />
-            </div>
-            <div className="composer-area">
-              {!snapshot.service.ready && (
-                <div className="config-notice">
-                  <span className="notice-dot" />
-                  <span>{snapshot.service.reason}</span>
-                  <button onClick={() => setHelp(true)}>了解</button>
-                </div>
-              )}
-              {error && (
-                <div className="error-banner" role="alert">
-                  <span>{error}</span>
                   <button
-                    aria-label="关闭错误提示"
-                    onClick={() => setError("")}
+                    className="button subtle"
+                    disabled={pending || !workflowNode}
+                    onClick={() => void forkBranch()}
                   >
-                    <X size={14} />
+                    ＋ 新建分支
                   </button>
                 </div>
-              )}
-              <form className="composer" onSubmit={send}>
-                <textarea
-                  ref={input}
-                  aria-label="描述你的网页或修改要求"
-                  value={draft}
-                  onChange={(e) => setDraft(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (
-                      e.key === "Enter" &&
-                      !e.shiftKey &&
-                      !e.nativeEvent.isComposing
-                    ) {
-                      e.preventDefault();
-                      void send();
-                    }
-                  }}
-                  placeholder={
-                    snapshot.messages.length
-                      ? "继续描述你的修改想法…"
-                      : "描述你的想法，让我们开始构建…"
-                  }
-                  maxLength={6000}
-                  rows={3}
-                />
-                <div className="composer-toolbar">
-                  <span className="model-label">
-                    <span className="model-dot" /> {snapshot.service.model}
-                  </span>
-                  {busy ? (
+                <div className="branch-switcher">
+                  {workflow?.branches.map((branch) => (
                     <button
-                      type="button"
-                      className="stop-button"
-                      disabled={pending}
-                      onClick={() => void stop()}
+                      key={branch.id}
+                      className={workflowBranch === branch.id ? "active" : ""}
+                      onClick={() => {
+                        setWorkflowBranch(branch.id);
+                        setWorkflowNode(branch.head_node_id);
+                      }}
                     >
-                      <Square size={12} fill="currentColor" />
-                      停止
-                    </button>
-                  ) : (
-                    <button
-                      className="send-button"
-                      aria-label="发送需求"
-                      disabled={
-                        !draft.trim() ||
-                        pending ||
-                        !snapshot.service.ready ||
-                        !snapshot.service.dailyRemaining
-                      }
-                    >
-                      {pending ? (
-                        <LoaderCircle size={18} className="spin" />
-                      ) : (
-                        <ArrowUp size={20} />
+                      {branch.name}
+                      {branch.candidate_version_id && (
+                        <span>
+                          {branch.candidate_version_id ===
+                          snapshot.project.current_version
+                            ? "当前"
+                            : "候选"}
+                        </span>
                       )}
                     </button>
-                  )}
+                  ))}
                 </div>
-              </form>
-              <div className="composer-hint">
-                <span>Enter 发送 · Shift + Enter 换行</span>
-                <span>今日剩余 {snapshot.service.dailyRemaining} 次</span>
-              </div>
-            </div>
-          </section>
-          <section
-            className={`preview-panel ${tab === "preview" ? "mobile-visible" : ""}`}
-          >
-            <div className="preview-toolbar">
-              <div className="preview-label">
-                <Eye size={16} />
-                <strong>预览</strong>
-                {version && <span>v{version.number}</span>}
-              </div>
-              <div className="device-switch">
-                <button
-                  className={device === "desktop" ? "active" : ""}
-                  aria-label="桌面预览"
-                  onClick={() => setDevice("desktop")}
-                >
-                  <Monitor size={16} />
-                </button>
-                <button
-                  className={device === "mobile" ? "active" : ""}
-                  aria-label="手机预览"
-                  onClick={() => setDevice("mobile")}
-                >
-                  <Smartphone size={15} />
-                </button>
-              </div>
-              <button
-                className="icon-button"
-                aria-label="重新加载预览"
-                title="重新加载预览"
-                disabled={!version}
-                onClick={() => setReload((x) => x + 1)}
-              >
-                <RefreshCw size={15} />
-              </button>
-            </div>
-            {isOld && (
-              <div className="old-version">
-                <span>正在查看历史版本 {version?.number}</span>
-                <button
-                  onClick={() => setSelected(snapshot.project.current_version)}
-                >
-                  回到当前
-                </button>
-                <button
-                  disabled={busy || pending}
-                  onClick={() => void restore()}
-                >
-                  恢复这个版本
-                </button>
-              </div>
-            )}
-            {isCandidate && <div className="old-version"><span>正在查看方案候选 v{version?.number} · 尚未成为当前作品</span><button onClick={() => setTab("workflow")}>返回步骤</button></div>}
-            <div
-              className={`preview-canvas ${version ? "has-page" : ""} ${device === "mobile" ? "phone" : ""}`}
-            >
-              {version ? (
-                <iframe
-                  key={`${version.id}-${reload}`}
-                  title="生成网页预览"
-                  srcDoc={version.html}
-                  sandbox="allow-scripts"
-                  referrerPolicy="no-referrer"
-                />
-              ) : selected ? (
-                <div className="preview-loading">
-                  <LoaderCircle className="spin" />
-                  正在加载版本…
-                </div>
-              ) : (
-                <div className="empty-preview">
-                  <div className="canvas-grid" />
-                  <div className="empty-art">
-                    <div className="floating-chip chip-code">
-                      <Code2 size={18} />
-                    </div>
-                    <div className="mini-browser">
-                      <div className="mini-top">
-                        <span />
-                        <span />
-                        <span />
+                <div className="workflow-tree">
+                  {workflow?.branches
+                    .filter((branch) => branch.id === workflowBranch)
+                    .map((branch) => (
+                      <div key={branch.id}>
+                        {workflow?.nodes
+                          .filter((node) => node.branch_id === branch.id)
+                          .map((node, index) => (
+                            <button
+                              key={node.id}
+                              className={`workflow-node ${workflowNode === node.id ? "selected" : ""}`}
+                              style={{
+                                marginLeft: `${Math.min(index, 4) * 14}px`,
+                              }}
+                              onClick={() => setWorkflowNode(node.id)}
+                            >
+                              <span className={`node-state ${node.status}`} />{" "}
+                              <span>
+                                {node.kind === "root"
+                                  ? "项目起点"
+                                  : node.kind === "fork"
+                                    ? "分支起点"
+                                    : node.kind === "discussion"
+                                      ? "节点讨论"
+                                      : "网页生成"}
+                              </span>
+                              <small>
+                                {node.status === "completed"
+                                  ? "已完成"
+                                  : node.status === "running" ||
+                                      node.status === "accepted"
+                                    ? "进行中"
+                                    : node.status === "failed"
+                                      ? "失败"
+                                      : "待执行"}
+                              </small>
+                            </button>
+                          ))}
+                        <div className="workflow-next">
+                          预计：预览确认 → 保存方案
+                        </div>
+                        {branch.candidate_version_id &&
+                          branch.candidate_version_id !==
+                            snapshot.project.current_version && (
+                            <>
+                              <button
+                                className="button subtle adopt-button"
+                                onClick={() => {
+                                  preview(branch.candidate_version_id!);
+                                  setTab("preview");
+                                }}
+                              >
+                                预览候选网页
+                              </button>
+                              <button
+                                className="primary adopt-button"
+                                disabled={pending || busy}
+                                onClick={() => void adoptCandidate()}
+                              >
+                                采用为当前作品
+                              </button>
+                            </>
+                          )}
                       </div>
-                      <div className="mini-content">
-                        <span className="mini-tag" />
-                        <div className="mini-heading" />
-                        <div className="mini-heading short" />
-                        <div className="mini-lines" />
-                        <div className="mini-cta" />
-                        <div className="mini-visual">
-                          <Atom size={58} strokeWidth={1} />
+                    ))}
+                </div>
+                <div className="workflow-discussion">
+                  <strong>节点讨论</strong>
+                  <small>
+                    讨论不会自动修改网页；需要改动时，使用下方“生成候选”。
+                  </small>
+                  {workflowMessages
+                    .filter((m) => !workflowNode || m.node_id === workflowNode)
+                    .map((message) => (
+                      <article key={message.id} className={message.role}>
+                        {message.content}
+                      </article>
+                    ))}
+                </div>
+                <div className="workflow-composer">
+                  <textarea
+                    value={draft}
+                    onChange={(e) => setDraft(e.target.value)}
+                    placeholder="讨论这个步骤，或描述要生成的修改…"
+                    rows={3}
+                  />
+                  <div>
+                    <button
+                      className="button subtle"
+                      disabled={
+                        !draft.trim() || pending || !snapshot.service.ready
+                      }
+                      onClick={() => void askNodeAI()}
+                    >
+                      询问 AI
+                    </button>
+                    <button
+                      className="button subtle"
+                      disabled={!draft.trim() || pending}
+                      onClick={() => void discussNode()}
+                    >
+                      仅记录
+                    </button>
+                    <button
+                      className="primary"
+                      disabled={
+                        !draft.trim() || pending || !snapshot.service.ready
+                      }
+                      onClick={() => void send()}
+                    >
+                      生成候选
+                    </button>
+                  </div>
+                </div>
+              </section>
+            </div>
+          )}
+          {mode === "app" ? (
+            workflowBranch && (
+              <AppWorkbench
+                loading={!!selected && version?.id !== selected}
+                key={workflowBranch}
+                branchId={workflowBranch}
+                version={version?.app_mode === "app" ? version : null}
+                candidate={isCandidate && version?.app_mode === "app"}
+                old={isOld && version?.app_mode === "app"}
+                restore={restore}
+                adopt={() => adoptCandidate(version!.id)}
+                refresh={load}
+                generated={generated}
+                tab={tab}
+                html={() => {
+                  setMode("html");
+                  setSelected(null);
+                  setTab("chat");
+                }}
+                asr={snapshot.service.asrConfigured}
+                busy={busy || pending}
+                error={error || snapshot.run?.error}
+                versions={snapshot.versions.filter((v) => v.app_mode === "app")}
+                preview={(id) =>
+                  id
+                    ? preview(id)
+                    : setSelected(
+                        snapshot.versions.find(
+                          (v) =>
+                            v.app_mode === "app" &&
+                            v.id === snapshot.project.current_version,
+                        )?.id ?? null,
+                      )
+                }
+              />
+            )
+          ) : (
+            <>
+              <section
+                className={`chat-panel ${tab === "chat" ? "mobile-visible" : ""}`}
+              >
+                <div className="panel-heading">
+                  <span>
+                    <span className="assistant-mark">
+                      <Atom size={17} />
+                    </span>{" "}
+                    构建助手
+                  </span>
+                  <span className="small-muted">与你一起，把想法变成现实</span>
+                </div>
+                <div className="conversation">
+                  {snapshot.messages.length === 0 ? (
+                    <div className="chat-welcome">
+                      <span className="welcome-icon">
+                        <WandSparkles size={24} />
+                      </span>
+                      <h2>
+                        你好，创作者 <span>✳</span>
+                      </h2>
+                      <p>今天，想做点什么？</p>
+                      <div className="assistant-intro">
+                        描述你想要的网页，我会帮你构建。
+                        <br />
+                        你可以随时预览、修改，或回到之前的版本。
+                      </div>
+                      <div className="suggestion-list">
+                        {examples.map((example) => (
+                          <button
+                            key={example.type}
+                            onClick={() => {
+                              setDraft(example.text);
+                              input.current?.focus();
+                            }}
+                          >
+                            <example.icon size={17} />
+                            <span>{example.title}</span>
+                            <ArrowUp size={14} />
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  ) : (
+                    snapshot.messages.map((message) => (
+                      <div
+                        className={`message ${message.role}`}
+                        key={message.id}
+                      >
+                        {message.role === "assistant" && (
+                          <div className="message-author">
+                            <span className="assistant-mark">
+                              <Atom size={15} />
+                            </span>{" "}
+                            toy <span>构建助手</span>
+                          </div>
+                        )}
+                        <div className="message-content">{message.content}</div>
+                        {message.version_id && (
+                          <button
+                            className={`version-card ${selected === message.version_id ? "selected" : ""}`}
+                            onClick={() => {
+                              preview(message.version_id!);
+                              setTab("preview");
+                            }}
+                          >
+                            <span className="version-icon">
+                              <FileCode2 size={18} />
+                            </span>
+                            <span>
+                              <strong>
+                                版本{" "}
+                                {
+                                  snapshot.versions.find(
+                                    (v) => v.id === message.version_id,
+                                  )?.number
+                                }
+                              </strong>
+                              <small>查看网页 · 已保存</small>
+                            </span>
+                            <ArrowRight size={15} />
+                          </button>
+                        )}
+                      </div>
+                    ))
+                  )}
+                  {busy && (
+                    <div className="activity-card" role="status">
+                      <LoaderCircle size={16} className="spin" />
+                      <div>
+                        <strong>{labels[snapshot.run!.status]}</strong>
+                        <p>{activity || "需求已收到，正在准备。"}</p>
+                      </div>
+                    </div>
+                  )}
+                  <div ref={chatEnd} />
+                </div>
+                <div className="composer-area">
+                  {!snapshot.service.ready && (
+                    <div className="config-notice">
+                      <span className="notice-dot" />
+                      <span>{snapshot.service.reason}</span>
+                      <button onClick={() => setHelp(true)}>了解</button>
+                    </div>
+                  )}
+                  {error && (
+                    <div className="error-banner" role="alert">
+                      <span>{error}</span>
+                      <button
+                        aria-label="关闭错误提示"
+                        onClick={() => setError("")}
+                      >
+                        <X size={14} />
+                      </button>
+                    </div>
+                  )}
+                  <form className="composer" onSubmit={send}>
+                    <textarea
+                      ref={input}
+                      aria-label="描述你的网页或修改要求"
+                      value={draft}
+                      onChange={(e) => setDraft(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (
+                          e.key === "Enter" &&
+                          !e.shiftKey &&
+                          !e.nativeEvent.isComposing
+                        ) {
+                          e.preventDefault();
+                          void send();
+                        }
+                      }}
+                      placeholder={
+                        snapshot.messages.length
+                          ? "继续描述你的修改想法…"
+                          : "描述你的想法，让我们开始构建…"
+                      }
+                      maxLength={6000}
+                      rows={3}
+                    />
+                    <div className="composer-toolbar">
+                      <span className="model-label">
+                        <span className="model-dot" /> {snapshot.service.model}
+                      </span>
+                      {busy ? (
+                        <button
+                          type="button"
+                          className="stop-button"
+                          disabled={pending}
+                          onClick={() => void stop()}
+                        >
+                          <Square size={12} fill="currentColor" />
+                          停止
+                        </button>
+                      ) : (
+                        <button
+                          className="send-button"
+                          aria-label="发送需求"
+                          disabled={
+                            !draft.trim() ||
+                            pending ||
+                            !snapshot.service.ready ||
+                            !snapshot.service.dailyRemaining
+                          }
+                        >
+                          {pending ? (
+                            <LoaderCircle size={18} className="spin" />
+                          ) : (
+                            <ArrowUp size={20} />
+                          )}
+                        </button>
+                      )}
+                    </div>
+                  </form>
+                  <div className="composer-hint">
+                    <span>Enter 发送 · Shift + Enter 换行</span>
+                    <span>今日剩余 {snapshot.service.dailyRemaining} 次</span>
+                  </div>
+                </div>
+              </section>
+              <section
+                className={`preview-panel ${tab === "preview" ? "mobile-visible" : ""}`}
+              >
+                <div className="preview-toolbar">
+                  <div className="preview-label">
+                    <Eye size={16} />
+                    <strong>预览</strong>
+                    {version && <span>v{version.number}</span>}
+                  </div>
+                  <div className="device-switch">
+                    <button
+                      className={device === "desktop" ? "active" : ""}
+                      aria-label="桌面预览"
+                      onClick={() => setDevice("desktop")}
+                    >
+                      <Monitor size={16} />
+                    </button>
+                    <button
+                      className={device === "mobile" ? "active" : ""}
+                      aria-label="手机预览"
+                      onClick={() => setDevice("mobile")}
+                    >
+                      <Smartphone size={15} />
+                    </button>
+                  </div>
+                  <button
+                    className="icon-button"
+                    aria-label="重新加载预览"
+                    title="重新加载预览"
+                    disabled={!version}
+                    onClick={() => setReload((x) => x + 1)}
+                  >
+                    <RefreshCw size={15} />
+                  </button>
+                </div>
+                {isOld && (
+                  <div className="old-version">
+                    <span>正在查看历史版本 {version?.number}</span>
+                    <button
+                      onClick={() =>
+                        snapshot.project.current_version
+                          ? preview(snapshot.project.current_version)
+                          : setSelected(null)
+                      }
+                    >
+                      回到当前
+                    </button>
+                    <button
+                      disabled={busy || pending}
+                      onClick={() => void restore()}
+                    >
+                      恢复这个版本
+                    </button>
+                  </div>
+                )}
+                {isCandidate && (
+                  <div className="old-version">
+                    <span>
+                      正在查看方案候选 v{version?.number} · 尚未成为当前作品
+                    </span>
+                    <button onClick={() => setDrawer(true)}>返回步骤</button>
+                    <button
+                      disabled={pending || busy}
+                      onClick={() => adoptCandidate(version!.id)}
+                    >
+                      采用为当前作品
+                    </button>
+                  </div>
+                )}
+                <div
+                  className={`preview-canvas ${version ? "has-page" : ""} ${device === "mobile" ? "phone" : ""}`}
+                >
+                  {version ? (
+                    <iframe
+                      key={`${version.id}-${reload}`}
+                      title="生成网页预览"
+                      srcDoc={version.html}
+                      sandbox="allow-scripts"
+                      referrerPolicy="no-referrer"
+                    />
+                  ) : selected ? (
+                    <div className="preview-loading">
+                      <LoaderCircle className="spin" />
+                      正在加载版本…
+                    </div>
+                  ) : (
+                    <div className="empty-preview">
+                      <div className="canvas-grid" />
+                      <div className="empty-art">
+                        <div className="floating-chip chip-code">
+                          <Code2 size={18} />
+                        </div>
+                        <div className="mini-browser">
+                          <div className="mini-top">
+                            <span />
+                            <span />
+                            <span />
+                          </div>
+                          <div className="mini-content">
+                            <span className="mini-tag" />
+                            <div className="mini-heading" />
+                            <div className="mini-heading short" />
+                            <div className="mini-lines" />
+                            <div className="mini-cta" />
+                            <div className="mini-visual">
+                              <Atom size={58} strokeWidth={1} />
+                            </div>
+                          </div>
+                        </div>
+                        <div className="floating-chip chip-spark">
+                          <Sparkles size={18} />
+                        </div>
+                        <div className="floating-label">
+                          <span /> 想法正在等待发芽
                         </div>
                       </div>
+                      <div className="empty-copy">
+                        <span className="eyebrow">
+                          A LITTLE IDEA. A NEW BEGINNING.
+                        </span>
+                        <h1>
+                          你的下一个作品，
+                          <br />
+                          <span>从一句话开始。</span>
+                        </h1>
+                        <p>
+                          在左侧描述你的想法，
+                          <br />
+                          它会在这里，慢慢成为现实。
+                        </p>
+                      </div>
+                      <div className="preview-promises">
+                        <span>
+                          <Check size={13} /> 即时预览
+                        </span>
+                        <span>
+                          <Check size={13} /> 随时修改
+                        </span>
+                        <span>
+                          <Check size={13} /> 自由下载
+                        </span>
+                      </div>
                     </div>
-                    <div className="floating-chip chip-spark">
-                      <Sparkles size={18} />
-                    </div>
-                    <div className="floating-label">
-                      <span /> 想法正在等待发芽
-                    </div>
-                  </div>
-                  <div className="empty-copy">
-                    <span className="eyebrow">
-                      A LITTLE IDEA. A NEW BEGINNING.
-                    </span>
-                    <h1>
-                      你的下一个作品，
-                      <br />
-                      <span>从一句话开始。</span>
-                    </h1>
-                    <p>
-                      在左侧描述你的想法，
-                      <br />
-                      它会在这里，慢慢成为现实。
-                    </p>
-                  </div>
-                  <div className="preview-promises">
-                    <span>
-                      <Check size={13} /> 即时预览
-                    </span>
-                    <span>
-                      <Check size={13} /> 随时修改
-                    </span>
-                    <span>
-                      <Check size={13} /> 自由下载
-                    </span>
-                  </div>
+                  )}
                 </div>
-              )}
-            </div>
-            <div className="preview-footer">
-              <span>
-                <ShieldCheck size={12} /> 独立预览空间
-              </span>
-              <span>
-                {version
-                  ? "已检查格式 · 效果请预览确认"
-                  : "每一个好想法，都值得被看见。"}
-              </span>
-            </div>
-          </section>
+                <div className="preview-footer">
+                  <span>
+                    <ShieldCheck size={12} /> 独立预览空间
+                  </span>
+                  <span>
+                    {version
+                      ? "已检查格式 · 效果请预览确认"
+                      : "每一个好想法，都值得被看见。"}
+                  </span>
+                </div>
+              </section>
+            </>
+          )}
         </main>
       </div>
       {history && (
@@ -978,7 +1404,7 @@ export default function App() {
                   <button
                     key={v.id}
                     onClick={() => {
-                      setSelected(v.id);
+                      preview(v.id);
                       setHistory(false);
                       setTab("preview");
                     }}
@@ -989,6 +1415,7 @@ export default function App() {
                     <span>
                       <strong>
                         版本 {v.number}{" "}
+                        <em>{v.app_mode === "app" ? "应用" : "网页"}</em>
                         {v.id === snapshot.project.current_version && (
                           <em>当前</em>
                         )}
@@ -1040,7 +1467,7 @@ export default function App() {
               </li>
             </ol>
             <div className="help-note">
-              当前支持展示型单页。图片用占位图形，不提供登录、支付或真实表单提交。邀请码是你找回作品的凭证，请妥善保管。
+              应用工作台可跟踪职位与准备任务。展示网页支持单页。图片用占位图形，不提供登录、支付或真实表单提交。邀请码是你找回作品的凭证，请妥善保管。
             </div>
             {!snapshot.service.ready && (
               <div className="help-note setup-note">

@@ -1,0 +1,16 @@
+{
+  "name": "atoms",
+  "main": "server/worker.ts",
+  "compatibility_date": "2026-06-01",
+  "compatibility_flags": ["nodejs_compat"],
+  "assets": {
+    "directory": "./dist",
+    "run_worker_first": ["/api", "/api/*"],
+    "not_found_handling": "single-page-application",
+  },
+  "durable_objects": {
+    "bindings": [{ "name": "ATOMS", "class_name": "Atoms" }],
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Atoms"] }],
+  "ai": { "binding": "AI" },
+}

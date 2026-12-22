@@ -15,6 +15,7 @@
   "include": [
     "src",
     "server",
+    "shared",
     "tests",
     "vite.config.ts",
     "playwright.config.ts"
